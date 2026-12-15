@@ -1035,6 +1035,14 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d.get("KEY_DIM") == 128 and d.get("VALUE_DIM") == 128,
     ),
     OpSpec(
+        op="kda_input_projection",
+        arch="gfx950",
+        variant="tlx",
+        impl="triton.tlx.ops.kernels.kda_input_projection.gfx950:kda_input_projection",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=_BF16,
+    ),
+    OpSpec(
         op="kda_output",
         arch="gfx950",
         variant="tlx",
