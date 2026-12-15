@@ -1035,6 +1035,14 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d.get("KEY_DIM") == 128 and d.get("VALUE_DIM") == 128,
     ),
     OpSpec(
+        op="mla_index_topk",
+        arch="gfx950",
+        variant="tlx",
+        impl="triton.tlx.ops.kernels.mla_index_topk.gfx950:mla_index_topk",
+        invariant_vocab=_VARLEN_DIMS,
+        dtypes=frozenset({"float32"}),
+    ),
+    OpSpec(
         op="mla_window_verify",
         arch="gfx950",
         variant="tlx",

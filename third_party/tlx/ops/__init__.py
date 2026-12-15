@@ -131,7 +131,7 @@ __all__ = [
     "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
     "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
     "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "mla_window_verify",
+    "mla_index_topk", "mla_window_verify",
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
@@ -2965,6 +2965,31 @@ def kda_recurrent_decode(q, k, v, g, beta, *, scale=1.0, state_pool, read_indice
     return fn(q, k, v, g, beta, scale=scale, state_pool=state_pool, read_indices=read_indices,
               write_indices=write_indices, cu_seqlens=cu_seqlens, A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound,
               beta_is_raw=beta_is_raw)
+
+
+def mla_index_topk(scores, lengths, pages, *, out, space=None):
+    """Select 2048 physical slots per row for one six-query MLA verification block.
+
+    FP32 scores [6, N] cover 1 to 8192 columns. Each int32 length [6]
+    specifies the number of valid scores starting at column zero. Page size is
+    one. Int32 pages [1, M] maps columns to slots, with M >= N. Pass a separate
+    contiguous int32 out [6, 2048] tensor. Short rows are padded with -1, and
+    out-of-range lengths produce all -1. Expects scores without NaNs.
+
+    Deterministic for a fixed input. Higher scores win, +0 precedes -0 and
+    equal keys favor earlier columns. The selected set is returned in unspecified
+    order. Forward only. No batch invariance guarantee.
+    """
+    space_name, invariance = _normalize_space_arg("mla_index_topk", space)
+    _check_single_config_space("mla_index_topk", space_name)
+    fn, spec = impl_for("mla_index_topk", device=scores.device)
+    check_inputs(spec, dtype=scores.dtype)
+    check_backward(spec, scores)
+    _check_enforced("mla_index_topk", spec, invariance)
+    try:
+        return fn(scores, lengths, pages, out=out)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def mla_window_verify(q, k, v, cache, indptr, indices, *, scale, out, space=None):
