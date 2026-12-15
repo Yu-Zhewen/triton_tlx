@@ -131,7 +131,7 @@ __all__ = [
     "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
     "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
     "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "rmsnorm_gemv", "mla_index_topk", "mla_window_verify",
+    "situ_down", "rmsnorm_gemv", "mla_index_topk", "mla_window_verify",
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
@@ -2965,6 +2965,28 @@ def kda_recurrent_decode(q, k, v, g, beta, *, scale=1.0, state_pool, read_indice
     return fn(q, k, v, g, beta, scale=scale, state_pool=state_pool, read_indices=read_indices,
               write_indices=write_indices, cu_seqlens=cu_seqlens, A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound,
               beta_is_raw=beta_is_raw)
+
+
+def situ_down(gate_up, weight, *, out, space=None):
+    """Fuse six rows of SiTU with the BF16 shared-expert projection on gfx950.
+
+    Split FP32 gate_up [6, 1536] with stride (6016, 1) into gate and up.
+    Compute 4*tanh(gate/4)*sigmoid(gate) times 25*tanh(up/25) and round to
+    BF16 before multiplying by weight.T. Near zero, the activation uses a
+    Taylor approximation. The dot accumulates in FP32. Supply contiguous
+    BF16 weight [7168, 768] and disjoint out [6, 7168]. All buffers must
+    be 16-byte aligned. Returns out. Forward only.
+    """
+    space_name, invariance = _normalize_space_arg("situ_down", space)
+    _check_single_config_space("situ_down", space_name)
+    fn, spec = impl_for("situ_down", device=gate_up.device)
+    check_inputs(spec, dtype=gate_up.dtype)
+    check_backward(spec, gate_up, weight, out)
+    _check_enforced("situ_down", spec, invariance)
+    try:
+        return fn(gate_up, weight, out=out)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def rmsnorm_gemv(q, kv, q_gain, kv_gain, weight, *, q_norm, kv_norm, out, space=None):
