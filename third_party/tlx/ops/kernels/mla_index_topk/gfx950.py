@@ -45,11 +45,9 @@ def _bucket(src, scores):
     center = tl.sum(a + b, 0) * 0.0078125
     spread = tl.sum(tl.abs(a - b), 0) * 0.015625
     scale = 80. / tl.maximum(spread, 1.e-20)
-    # Positive scale and clamping preserve order. Place signed NaNs in the
-    # extreme bins so the partition also respects the ordered FP32 bits.
     norm = (scores - center) * scale + 32.
     digit = tl.maximum(0., tl.minimum(63., norm)).to(tl.int32)
-    return tl.where(scores != scores, tl.where(scores.to(tl.int32, bitcast=True) < 0, 0, 63), digit)
+    return digit
 
 
 @triton.jit
@@ -78,14 +76,14 @@ def _exact_cut(keys, valid):
 
 
 @triton.jit
-def _rank_small(dst, keys, slots, above, equal, ranks, count, take):
+def _rank_small(dst, keys, slots, above, equal, ranks, count, take, SIZE: tl.constexpr):
     # The CTA exclusively owns this output row. Its first 128 words hold
     # at most 64 keys and their slots until every wave has reloaded them.
     rank = ranks >> 16
     tl.store(dst + rank, keys, mask=equal)
     tl.store(dst + 64 + rank, slots, mask=equal)
     tl.debug_barrier()
-    j = tl.arange(0, 64)
+    j = tl.arange(0, SIZE)
     live = j < count
     key = tl.load(dst + j, mask=live, other=0)
     selected = tl.load(dst + 64 + j, mask=live, other=0)
@@ -137,7 +135,10 @@ def _tlx_mla_index_topk(Scores, Lengths, Pages, Out, stride, width, FULL: tl.con
     flags = above.to(tl.int32) | (equal.to(tl.int32) << 16)
     ranks = tl.cumsum(flags, 0) - flags
     if count <= 64:
-        _rank_small(dst, keys, slots, above, equal, ranks, count, take)
+        if count <= 32:
+            _rank_small(dst, keys, slots, above, equal, ranks, count, take, 32)
+        else:
+            _rank_small(dst, keys, slots, above, equal, ranks, count, take, 64)
     else:
         tie = ranks >> 16
         pos = tl.where(above, ranks & 65535, 2048 - take + tie)
