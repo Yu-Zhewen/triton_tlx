@@ -80,6 +80,35 @@ def test_mla_index_topk(width, stride):
                 assert torch.equal(src.view(torch.uint8), saved.view(torch.uint8))
 
 
+@pytest.mark.parametrize("width", [2145, 8192])
+def test_mla_index_topk_boundary_buckets(width):
+    # The sample runs at 64:128 and 128:192 are +1 and -1. This centers
+    # the bucket [0, 0.025) at index 32, with exactly 2016 higher scores.
+    scores = torch.full((6, width), -1., device="cuda")
+    scores[:, :2080] = 1.
+    scores[:, 128:192] = -1.
+    scores[0, 2080:2144] = 0.01  # Exactly 64 candidates, 32 retained.
+    scores[1, 2080:2145] = 0.01  # A constant overflow bucket.
+    scores[2, 2080:2145] = torch.linspace(0.001, 0.024, 65, device="cuda")
+    scores[3, 2080:2144] = torch.linspace(0.024, 0.001, 64, device="cuda")
+    scores[4, 2080:2145] = -0.
+    scores[4, 2081:2145:2] = 0.
+    scores[5, 2080:2145] = -float("inf")
+    scores[5, 64:192] = float("inf")
+    scores[:, 2145:] = float("inf")  # Inactive scores must never win.
+    opts = dict(device="cuda", dtype=torch.int32)
+    pages = (torch.randperm(width, **opts) + 1000007).reshape(1, -1)
+    lengths = torch.full((6, ), 2145, **opts)
+    expected = _reference(scores, [2145] * 6, pages)
+    storage = torch.full((6 * 2048 + 32, ), -42, **opts)
+    out = storage[16:-16].reshape(6, 2048)
+    for _ in range(3):
+        out.fill_(-2)
+        mla_index_topk(scores, lengths, pages, out=out)
+        assert torch.equal(out.cpu().sort(dim=1).values, expected)
+        assert (storage[:16] == -42).all() and (storage[-16:] == -42).all()
+
+
 def test_mla_index_topk_rejects_invalid_inputs():
     scores = torch.empty((6, 8193), device="cuda")
     opts = dict(device="cuda", dtype=torch.int32)
