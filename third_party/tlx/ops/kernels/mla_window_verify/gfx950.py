@@ -134,14 +134,17 @@ def mla_window_verify(q, k, v, cache, indptr, indices, *, scale, out):
         and q.is_cuda and all(x.stride(0) * rows < 2**30 for x in (q, k, v, out))
     ):
         raise ValueError("Expected a packed BF16 six-row MLA block with an indexed E4M3 prefix")
-    splits = 32 if rows <= 12 else 16 if rows <= 48 else 8
+    # One 64-key tile per split for <= 4 requests. At larger batches,
+    # halve the partial traffic and use two waves for each final merge.
+    splits = 16 if rows <= 24 else 8
+    merge_warps = 4 if rows <= 24 else 2
     partial = torch.empty((rows, splits, 12, 512), dtype=torch.bfloat16, device=q.device)
     lse = torch.empty((rows, splits, 12), dtype=torch.float32, device=q.device)
     log2_scale = scale * 1.4426950408889634
     _tlx_mla_window_split[(rows, splits)](
         q, cache, indptr, indices, partial, lse, log2_scale, q.stride(0), q.stride(1), cache.stride(0),
-        splits, 32, 4, num_warps=4, num_stages=1)
+        splits, 64, 4, num_warps=4, num_stages=1)
     _tlx_mla_window_combine[(rows, 12)](
         q, k, v, partial, lse, out, log2_scale, q.stride(0), q.stride(1), k.stride(0), v.stride(0),
-        out.stride(0), out.stride(1), splits, num_warps=4, num_stages=1)
+        out.stride(0), out.stride(1), splits, num_warps=merge_warps, num_stages=1)
     return out
