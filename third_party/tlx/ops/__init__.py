@@ -131,7 +131,7 @@ __all__ = [
     "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
     "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
     "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "mla_index_topk", "mla_window_verify",
+    "rmsnorm_gemv", "mla_index_topk", "mla_window_verify",
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
@@ -2965,6 +2965,31 @@ def kda_recurrent_decode(q, k, v, g, beta, *, scale=1.0, state_pool, read_indice
     return fn(q, k, v, g, beta, scale=scale, state_pool=state_pool, read_indices=read_indices,
               write_indices=write_indices, cu_seqlens=cu_seqlens, A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound,
               beta_is_raw=beta_is_raw)
+
+
+def rmsnorm_gemv(q, kv, q_gain, kv_gain, weight, *, q_norm, kv_norm, out, space=None):
+    """Normalize six BF16 Q and KV rows and project normalized Q on gfx950.
+
+    Q [6, 1536] and KV [6, 512] must have unit inner stride and 16-byte
+    aligned rows. Pass contiguous gains [1536] and [512] and a row-major
+    stacked weight [6400, 1536]. Accumulation uses FP32 with epsilon 1e-5
+    for both norms. Normalized Q is rounded to BF16 before projection.
+
+    Provide separate contiguous BF16 q_norm [6, 1536], kv_norm [6, 512]
+    and out [6, 6400]. Use kv_norm=kv for in-place KV normalization.
+    Other overlaps are unsupported. All buffers must be 16-byte aligned.
+    Returns out. Forward only.
+    """
+    space_name, invariance = _normalize_space_arg("rmsnorm_gemv", space)
+    _check_single_config_space("rmsnorm_gemv", space_name)
+    fn, spec = impl_for("rmsnorm_gemv", device=q.device)
+    check_inputs(spec, dtype=q.dtype)
+    check_backward(spec, q, kv, q_gain, kv_gain, weight, q_norm, kv_norm, out)
+    _check_enforced("rmsnorm_gemv", spec, invariance)
+    try:
+        return fn(q, kv, q_gain, kv_gain, weight, q_norm=q_norm, kv_norm=kv_norm, out=out)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def mla_index_topk(scores, lengths, pages, *, out, space=None):

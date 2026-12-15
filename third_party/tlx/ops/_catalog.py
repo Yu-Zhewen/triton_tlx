@@ -1035,6 +1035,14 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d.get("KEY_DIM") == 128 and d.get("VALUE_DIM") == 128,
     ),
     OpSpec(
+        op="rmsnorm_gemv",
+        arch="gfx950",
+        variant="tlx",
+        impl="triton.tlx.ops.kernels.rmsnorm_gemv.gfx950:rmsnorm_gemv",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=_BF16,
+    ),
+    OpSpec(
         op="mla_index_topk",
         arch="gfx950",
         variant="tlx",
