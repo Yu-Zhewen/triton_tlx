@@ -131,7 +131,7 @@ __all__ = [
     "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
     "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
     "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "situ_down", "rmsnorm_gemv", "mla_index_topk", "mla_window_verify",
+    "kda_output", "situ_down", "rmsnorm_gemv", "mla_index_topk", "mla_window_verify",
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
@@ -2965,6 +2965,31 @@ def kda_recurrent_decode(q, k, v, g, beta, *, scale=1.0, state_pool, read_indice
     return fn(q, k, v, g, beta, scale=scale, state_pool=state_pool, read_indices=read_indices,
               write_indices=write_indices, cu_seqlens=cu_seqlens, A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound,
               beta_is_raw=beta_is_raw)
+
+
+def kda_output(x, gate, gain, weight, *, out, space=None):
+    """Apply headwise RMSNorm, sigmoid gating and a BF16 projection on gfx950.
+
+    Use contiguous BF16 x [6, 1536] with twelve heads of width 128, BF16
+    gate logits of the same shape with unit inner stride and 16-byte aligned
+    rows, a contiguous BF16 or FP32 gain [128] and a contiguous BF16 weight
+    [7168, 1536]. RMSNorm uses epsilon 1e-5. The gated activation is rounded
+    to BF16 before the FP32-accumulated matrix product.
+
+    Returns the caller's separate contiguous BF16 out [6, 7168]. All BF16
+    matrices must be 16-byte aligned. The result is a local partial. The
+    caller owns the tensor parallel reduction. Forward only.
+    """
+    space_name, invariance = _normalize_space_arg("kda_output", space)
+    _check_single_config_space("kda_output", space_name)
+    fn, spec = impl_for("kda_output", device=x.device)
+    check_inputs(spec, dtype=x.dtype)
+    check_backward(spec, x, gate, gain, weight, out)
+    _check_enforced("kda_output", spec, invariance)
+    try:
+        return fn(x, gate, gain, weight, out=out)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def situ_down(gate_up, weight, *, out, routed_input=None, routed_out=None, space=None):
