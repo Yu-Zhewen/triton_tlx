@@ -131,6 +131,7 @@ __all__ = [
     "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
     "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
     "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
+    "mla_window_verify",
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
@@ -2964,6 +2965,34 @@ def kda_recurrent_decode(q, k, v, g, beta, *, scale=1.0, state_pool, read_indice
     return fn(q, k, v, g, beta, scale=scale, state_pool=state_pool, read_indices=read_indices,
               write_indices=write_indices, cu_seqlens=cu_seqlens, A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound,
               beta_is_raw=beta_is_raw)
+
+
+def mla_window_verify(q, k, v, cache, indptr, indices, *, scale, out, space=None):
+    """Forward-only causal MLA for a six-token draft with a 1024-token window.
+
+    Pass BF16 q [6B, 12, 576], k [6B, 1, 576], v [6B, 1, 512], and an
+    E4M3FN latent cache [slots, 1, 576] at unit scale. The first 512 cache
+    channels are also the values. indptr [B+1] indexes chronological runs of
+    valid cache slot IDs in indices. Both index arrays use int32 or int64.
+    B is 1 to 64. The caller supplies valid offsets and slots on the device.
+
+    Writes and returns the caller's disjoint BF16 out [6B, 12, 512]. The last
+    dimension of every tensor must have unit stride. Uses BF16 dot products
+    and FP32 accumulation. Deterministic for a fixed launch, with no bitwise
+    batch invariance guarantee across split counts. No backward support.
+    """
+    space_name, invariance = _normalize_space_arg("mla_window_verify", space)
+    _check_single_config_space("mla_window_verify", space_name)
+    fn, spec = impl_for("mla_window_verify", device=q.device)
+    check_inputs(spec, dtype=q.dtype)
+    check_backward(spec, q, k, v, cache, out)
+    _check_enforced("mla_window_verify", spec, invariance)
+    if not isinstance(scale, (float, int)) or not math.isfinite(scale):
+        raise InvalidInput("mla_window_verify requires a finite scalar scale")
+    try:
+        return fn(q, k, v, cache, indptr, indices, scale=scale, out=out)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def _check_sliding_window(op, sliding_window):
