@@ -2967,7 +2967,7 @@ def kda_recurrent_decode(q, k, v, g, beta, *, scale=1.0, state_pool, read_indice
               beta_is_raw=beta_is_raw)
 
 
-def situ_down(gate_up, weight, *, out, space=None):
+def situ_down(gate_up, weight, *, out, routed_input=None, routed_out=None, space=None):
     """Fuse six rows of SiTU with the BF16 shared-expert projection on gfx950.
 
     Split FP32 gate_up [6, 1536] with stride (6016, 1) into gate and up.
@@ -2975,16 +2975,19 @@ def situ_down(gate_up, weight, *, out, space=None):
     BF16 before multiplying by weight.T. Near zero, the activation uses a
     Taylor approximation. The dot accumulates in FP32. Supply contiguous
     BF16 weight [7168, 768] and disjoint out [6, 7168]. All buffers must
-    be 16-byte aligned. Returns out. Forward only.
+    be 16-byte aligned. Optionally cast routed_input, an FP32 [6, 3584]
+    slice with strides (6016, 1), to a disjoint contiguous BF16 routed_out
+    of the same shape in the same launch. Both routed arguments must be
+    supplied together. Returns out. Forward only.
     """
     space_name, invariance = _normalize_space_arg("situ_down", space)
     _check_single_config_space("situ_down", space_name)
     fn, spec = impl_for("situ_down", device=gate_up.device)
     check_inputs(spec, dtype=gate_up.dtype)
-    check_backward(spec, gate_up, weight, out)
+    check_backward(spec, gate_up, weight, out, routed_input, routed_out)
     _check_enforced("situ_down", spec, invariance)
     try:
-        return fn(gate_up, weight, out=out)
+        return fn(gate_up, weight, out=out, routed_input=routed_input, routed_out=routed_out)
     except ValueError as exc:
         raise InvalidInput(str(exc)) from exc
 

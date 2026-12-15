@@ -1,4 +1,4 @@
-"""Fused six-row SiTU activation and shared-expert down projection on gfx950."""
+"""Six-row SiTU and shared-expert projection with an optional routed cast on gfx950."""
 
 import torch
 import triton
@@ -27,8 +27,20 @@ def _situ(g, u):
 
 
 @triton.jit
-def _tlx_situ_down(X, W, Y):
+def _tlx_situ_down(X, W, Y, RoutedInput, RoutedOut, CAST: tl.constexpr):
     tile = tl.program_id(0)
+    # 224 projection tiles leave space on a 256-CU GPU. Four additional
+    # programs per token cast disjoint segments of the routed projection.
+    # This branch has no dependency on the SiTU or matrix product.
+    if CAST:
+        if tile >= 224:
+            part = tile - 224
+            token = part // 4
+            d = (part % 4) * 1024 + tl.arange(0, 1024)
+            x = tl.load(RoutedInput + token * 6016 + d, mask=d < 3584, other=0.)
+            tl.store(RoutedOut + token * 3584 + d, x.to(tl.bfloat16), mask=d < 3584)
+            return
+
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 32], True, [4, 1, 1])
     lhs: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
     rhs: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
@@ -75,7 +87,7 @@ def _tlx_situ_down(X, W, Y):
     tl.store(Y + row[:, None] * 7168 + tile * 32 + cols[None, :], y.to(tl.bfloat16), mask=row[:, None] < 6)
 
 
-def situ_down(gate_up, weight, *, out):
+def situ_down(gate_up, weight, *, out, routed_input=None, routed_out=None):
     """Compute the Kimi K3.1 TP8 shared expert's local output on gfx950.
 
     Split gate_up into two equal column slices g and u. Compute
@@ -87,24 +99,44 @@ def situ_down(gate_up, weight, *, out):
     gate_up is FP32 [6, 1536] with element strides (6016, 1), the slice
     of the merged projection containing the gate and up channels.
     weight is BF16 [7168, 768] with strides (768, 1). Pass a separate
-    BF16 output [6, 7168] with strides (7168, 1). All start addresses
-    must be 16-byte aligned and on the same GPU. Forward only. Writes
-    and returns out, leaving both inputs unchanged.
+    BF16 output [6, 7168] with strides (7168, 1).
+
+    Optionally supply both routed_input and routed_out to cast a second
+    FP32 [6, 3584] slice with strides (6016, 1) to a contiguous BF16
+    [6, 3584] tensor in the same launch. Neither output may overlap an
+    input or the other output. All start addresses must be 16-byte
+    aligned and on the same GPU. Forward only. Returns out and leaves
+    the inputs unchanged.
     """
-    for name, tensor, dtype, shape, strides in (
+    cast = routed_input is not None
+    if cast != (routed_out is not None):
+        raise ValueError("routed_input and routed_out must be supplied together")
+    inputs = (gate_up, weight)
+    outputs = (out, )
+    specs = (
         ("gate_up", gate_up, torch.float32, (6, 1536), (6016, 1)),
         ("weight", weight, torch.bfloat16, (7168, 768), (768, 1)),
         ("out", out, torch.bfloat16, (6, 7168), (7168, 1)),
-    ):
+    )
+    if cast:
+        inputs += (routed_input, )
+        outputs += (routed_out, )
+        specs += (
+            ("routed_input", routed_input, torch.float32, (6, 3584), (6016, 1)),
+            ("routed_out", routed_out, torch.bfloat16, (6, 3584), (3584, 1)),
+        )
+    for name, tensor, dtype, shape, strides in specs:
         if (not tensor.is_cuda or tensor.device != gate_up.device or tensor.dtype != dtype or tensor.shape != shape
                 or tensor.stride() != strides or tensor.data_ptr() % 16):
             raise ValueError(f"{name} must be a 16-byte aligned {dtype} GPU tensor of shape {shape} and strides {strides}")
-    start = out.data_ptr()
-    end = start + out.numel() * out.element_size()
-    for tensor in (gate_up, weight):
-        span = (tensor.shape[0] - 1) * tensor.stride(0) + tensor.shape[1]
-        if tensor.data_ptr() < end and start < tensor.data_ptr() + span * tensor.element_size():
-            raise ValueError("out must not overlap gate_up or weight")
+    for i, dst in enumerate(outputs):
+        start = dst.data_ptr()
+        end = start + dst.numel() * dst.element_size()
+        for tensor in inputs + outputs[:i]:
+            span = (tensor.shape[0] - 1) * tensor.stride(0) + tensor.shape[1]
+            if tensor.data_ptr() < end and start < tensor.data_ptr() + span * tensor.element_size():
+                raise ValueError("output buffers must not overlap each other or the inputs")
     with torch.cuda.device(gate_up.device):
-        _tlx_situ_down[(224, )](gate_up, weight, out, num_warps=4, num_stages=1)
+        grid = (248 if cast else 224, )
+        _tlx_situ_down[grid](gate_up, weight, out, routed_input, routed_out, cast, num_warps=4, num_stages=1)
     return out

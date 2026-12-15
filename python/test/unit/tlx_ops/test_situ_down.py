@@ -1,4 +1,4 @@
-"""Eager and graph tests for six-token SiTU and shared-expert projection."""
+"""Six-token SiTU, shared-expert projection and exact routed BF16 cast."""
 
 import pytest
 import torch
@@ -24,13 +24,18 @@ def _oracle(gate_up, weight):
     return (h.bfloat16().float() @ weight.float().T).bfloat16()
 
 
-def test_situ_down_eager_and_graph():
+@pytest.mark.parametrize("cast", [False, True])
+def test_situ_down_eager_and_graph(cast):
     torch.manual_seed(31)
     front, weight, storage, out = _inputs()
     gate_up = front[:, :1536]
+    routed = front[:, 1536 + 896:]
+    guarded = weight.new_full((6 * 3584 + 256, ), 53)
+    cast_out = guarded[128:-128].view(6, 3584)
+    extra = dict(routed_input=routed, routed_out=cast_out) if cast else {}
 
     def run():
-        return situ_down(gate_up, weight, out=out)
+        return situ_down(gate_up, weight, out=out, **extra)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -50,10 +55,16 @@ def test_situ_down_eager_and_graph():
             gate_up[2].mul_(64)
             gate_up[3, 768:].zero_()
             gate_up[4, :768].mul_(4)
+            # Signed zeros and halfway cases check rounding to nearest even.
+            routed[:, :6] = front.new_tensor([0., -0., 1 + 2**-8, 1 + 3 * 2**-8, -1 - 2**-8, -1 - 3 * 2**-8])
+            routed[:, -1] = torch.arange(6, device="cuda").float() + 11.
         initial_front, initial_weight = front.clone(), weight.clone()
         ref = _oracle(gate_up, weight).float()
+        expected_cast = routed.bfloat16().view(torch.int16)
         for call in (run, graph.replay):
             out.fill_(float("nan"))
+            if cast:
+                cast_out.fill_(float("nan"))
             call()
             diff = (out.float() - ref).abs()
             # Saturated and tiny rows need different absolute tolerances.
@@ -64,6 +75,10 @@ def test_situ_down_eager_and_graph():
             assert torch.equal(weight, initial_weight)
             assert torch.all(storage[:6 * 3584] == 37)
             assert torch.all(storage[-128:] == 37)
+            if cast:
+                assert torch.equal(cast_out.view(torch.int16), expected_cast)
+                assert torch.all(guarded[:128] == 53)
+                assert torch.all(guarded[-128:] == 53)
 
 
 def test_situ_down_rounds_before_projection():
@@ -96,6 +111,22 @@ def test_situ_down_rejects_invalid_inputs():
         dict(out=out.float()),
         dict(out=weight.flatten()[:out.numel()].view_as(out)),
         dict(out=front.view(torch.bfloat16).flatten()[:out.numel()].view_as(out)),
+    ):
+        with pytest.raises(InvalidInput):
+            situ_down(**(args | bad))
+    args.update(routed_input=front[:, 2432:], routed_out=weight.new_empty((6, 3584)))
+    for bad in (
+        dict(routed_input=None),
+        dict(routed_out=None),
+        dict(routed_input=front[:, 2431:-1]),
+        dict(routed_input=front[:, 2432:].contiguous()),
+        dict(routed_input=front.bfloat16()[:, 2432:]),
+        dict(routed_out=args["routed_out"].float()),
+        dict(routed_out=args["routed_out"][:-1]),
+        dict(routed_out=out[:, ::2]),
+        dict(routed_out=out.view(-1)[:6 * 3584].view(6, 3584)),
+        dict(routed_out=weight[:28].view(6, 3584)),
+        dict(routed_out=front.view(torch.bfloat16).flatten()[:6 * 3584].view(6, 3584)),
     ):
         with pytest.raises(InvalidInput):
             situ_down(**(args | bad))
